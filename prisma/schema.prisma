@@ -1,0 +1,241 @@
+// Rippling clone — data model
+// The payroll flow is the spine: Employees (+ their timecards) are the inputs,
+// a PayRun is one payroll cycle, and each PayStub is one worker's calculated
+// pay for that run. Missing critical info on an employee blocks them from a run.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Employee {
+  id        String @id @default(cuid())
+  firstName String
+  lastName  String
+  email     String @unique
+  title     String
+  department String
+  workLocation String @default("San Francisco")
+  managerName  String?
+
+  // Classification drives which step of the payroll wizard they appear in.
+  // "SALARY" | "HOURLY" | "CONTRACTOR"
+  payType      String @default("SALARY")
+  annualSalary Int    @default(0) // salaried: dollars/year
+  hourlyRate   Float  @default(0) // hourly: dollars/hour
+  flatPay      Float  @default(0) // contractor: 1099 payment per run
+
+  state         String @default("CA")
+  retirementPct Float  @default(0.05)
+
+  // Recurring earnings/benefits shown in the earnings grid.
+  lifeInsuranceImputed Float @default(0)
+  longTermDisability   Float @default(0)
+  shortTermDisability  Float @default(0)
+  reimbursements       Float @default(0)
+
+  // ── Critical info required to run payroll. NULL == missing == blocks the run.
+  bankAccount        String?
+  ssn                String?
+  homeLocation       String?
+  federalWithholding String?
+  stateWithholding   String?
+
+  status   String   @default("ACTIVE") // "ACTIVE" | "TERMINATED"
+  hireDate DateTime @default(now())
+
+  payStubs            PayStub[]
+  timecards           Timecard[]
+  todos               Todo[]
+  reimbursementItems  Reimbursement[]
+  deductions          Deduction[]
+  garnishments        Garnishment[]
+  taxExemptions       TaxExemption[]
+
+  createdAt DateTime @default(now())
+}
+
+model PayRun {
+  id          String   @id @default(cuid())
+  label       String
+  scheduleType String  @default("Semi-monthly") // pay schedule name
+  periodStart DateTime
+  periodEnd   DateTime
+  payDate     DateTime
+  approveBy   DateTime
+
+  // Lifecycle: DRAFT -> PENDING_APPROVAL -> APPROVED -> PAID
+  // plus terminal buckets: FAILED, ARCHIVED (mirrors Rippling's tabs).
+  status   String  @default("DRAFT")
+  isOffCycle Boolean @default(false)
+  // Whether Rippling tried (and possibly failed) to auto-approve this run.
+  autoApprove Boolean @default(true)
+
+  payStubs PayStub[]
+
+  createdAt  DateTime  @default(now())
+  approvedAt DateTime?
+  paidAt     DateTime?
+}
+
+model PayStub {
+  id         String @id @default(cuid())
+  payRunId   String
+  employeeId String
+
+  payRun   PayRun   @relation(fields: [payRunId], references: [id], onDelete: Cascade)
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  // Whether this person is actually being paid in the run. Employees missing
+  // critical info are kept in the run but excluded until resolved.
+  included Boolean @default(true)
+
+  // ── Earnings snapshot
+  basePay        Float @default(0)
+  overtimePay    Float @default(0)
+  doubleOtPay    Float @default(0)
+  additionalPay  Float @default(0)
+  reimbursements Float @default(0)
+  hoursWorked    Float @default(0)
+  overtimeHours  Float @default(0)
+
+  grossPay Float @default(0)
+
+  // ── Employee-side withholdings
+  federalTax     Float @default(0)
+  stateTax       Float @default(0)
+  socialSecurity Float @default(0)
+  medicare       Float @default(0)
+  retirement401k Float @default(0)
+
+  // ── Employer-side taxes (company cost, not withheld from employee)
+  employerSocialSecurity Float @default(0)
+  employerMedicare       Float @default(0)
+  employerFuta           Float @default(0)
+  employerSuta           Float @default(0)
+
+  netPay Float @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@unique([payRunId, employeeId])
+}
+
+model Timecard {
+  id         String @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  date        DateTime
+  clockIn     String  // "07:05 AM"
+  clockOut    String? // null/very-long shift => potential missed clockout
+  regularMin  Int     @default(0)
+  overtimeMin Int     @default(0)
+  status      String  @default("PENDING") // "PENDING" | "APPROVED"
+  missedClockout Boolean @default(false)
+
+  createdAt DateTime @default(now())
+}
+
+model Todo {
+  id         String  @id @default(cuid())
+  title      String
+  priority   String  @default("NORMAL") // "IMPORTANT" | "NORMAL"
+  dueDate    DateTime
+  done       Boolean @default(false)
+  // Optional owner; null == an admin/company-level task.
+  employeeId String?
+  employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+}
+
+// ── Payroll tab models ─────────────────────────────────────────────────────
+
+// Company-wide payroll configuration (single row).
+model PayrollSettings {
+  id                  String   @id @default("singleton")
+  legalName           String   @default("FSB Demo, Inc.")
+  ein                 String   @default("12-3456789")
+  payFrequency        String   @default("Semi-monthly")
+  payDay              String   @default("Last business day")
+  principalOfficer    String   @default("Algie Wintheiser")
+  bankName            String   @default("Silicon Valley Bank")
+  bankLast4           String   @default("0345")
+  defaultWorkLocation String   @default("San Francisco, CA")
+  autoRun             Boolean  @default(true)
+  approvalLeadDays    Int      @default(4)
+  updatedAt           DateTime @default(now()) @updatedAt
+}
+
+model Reimbursement {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime
+  amount     Float
+  category   String   @default("Travel")
+  memo       String?
+  status     String   @default("PENDING") // PENDING | APPROVED | PAID
+  createdAt  DateTime @default(now())
+}
+
+model Deduction {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  type       String   // 401(k), Medical, Dental, Vision, HSA, Custom
+  calcType   String   @default("FIXED") // FIXED | PERCENT
+  amount     Float    // dollars per period, or percent of gross
+  preTax     Boolean  @default(true)
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now())
+}
+
+model Garnishment {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  type       String   // Child Support, Tax Levy, Creditor Debt, Student Loan
+  caseNumber String
+  agency     String
+  calcType   String   @default("FIXED") // FIXED | PERCENT
+  amount     Float
+  maxPercent Float    @default(0) // disposable-income cap
+  status     String   @default("ACTIVE") // ACTIVE | RELEASED
+  createdAt  DateTime @default(now())
+}
+
+model TaxNotice {
+  id           String   @id @default(cuid())
+  agency       String   // IRS, CA EDD, NY DTF
+  jurisdiction String   // Federal, California
+  form         String   // Form 941, DE-9
+  period       String   // Q2 2026
+  dueDate      DateTime
+  amount       Float
+  status       String   @default("EXPECTED") // EXPECTED | FILED | PAID | ACTION_NEEDED
+  createdAt    DateTime @default(now())
+}
+
+model TaxExemption {
+  id         String    @id @default(cuid())
+  scope      String    @default("COMPANY") // COMPANY | EMPLOYEE
+  employeeId String?
+  employee   Employee? @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  taxType    String    // FUTA, SUTA, FICA, Federal Income, State Income
+  reason     String
+  active     Boolean   @default(true)
+  createdAt  DateTime  @default(now())
+}
+
+// Chart-of-accounts mapping for the Accounting tab.
+model GLAccount {
+  id       String @id @default(cuid())
+  category String @unique // Wages Expense, Employer Taxes, Cash, Tax Liabilities, 401(k) Payable
+  code     String
+}
